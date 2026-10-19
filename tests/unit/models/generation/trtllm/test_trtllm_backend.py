@@ -163,8 +163,9 @@ def test_collective_refit_runs_at_async_engine_boundary(
     assert convert.call_count == int(fp8)
     # WorkerExtension's lifecycle: begin (unwrap -> begin_update_weights ->
     # pre_reload_weights), the refit itself, finalize (finalize_update_weights
-    # -> process/post hooks), recompute in-flight requests, finish
-    # (reset_prefix_cache -> sync -> re-wrap).
+    # -> process/post hooks), then NcclExtension's finish: recompute in-flight
+    # requests (which resets the prefix cache inside TRT-LLM) only when asked,
+    # sync, re-wrap. The reusable prefix cache is otherwise kept.
     assert call_order == [
         "unwrap",
         "begin",
@@ -175,13 +176,12 @@ def test_collective_refit_runs_at_async_engine_boundary(
         "process",
         "post",
         *(["recompute"] if recompute_kv else []),
-        "reset_prefix",
         "cuda_sync",
         "restore",
     ]
     model_loader.abort_update_weights.assert_not_called()
     assert engine.recompute_active_requests.call_count == int(recompute_kv)
-    engine.reset_prefix_cache.assert_called_once_with()
+    engine.reset_prefix_cache.assert_not_called()
 
 
 def test_collective_refit_requires_metadata():

@@ -53,12 +53,9 @@ def test_collective_refit_recomputes_active_requests_only_when_requested(
     engine.model_engine.restore_compiled_model_after_refit.assert_called_once_with(
         engine.resource_manager
     )
-    # finish_weight_update always resets the prefix cache; recompute_kv adds a
-    # recompute of in-flight requests before it.
+    # A collective refit keeps the reusable prefix cache; recompute_kv re-prefills
+    # the in-flight requests instead, which resets it inside TRT-LLM.
     calls = [c[0] for c in engine.method_calls]
     assert [
         c for c in calls if c in ("recompute_active_requests", "reset_prefix_cache")
-    ] == [
-        *(["recompute_active_requests"] if recompute_kv else []),
-        "reset_prefix_cache",
-    ]
+    ] == (["recompute_active_requests"] if recompute_kv else [])

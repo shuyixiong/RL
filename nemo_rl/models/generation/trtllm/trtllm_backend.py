@@ -129,6 +129,26 @@ class NcclExtension(WorkerExtension):
             fp8_quantization.validate_routed_experts(state_dict_info)
             _require_fp8_refit_hooks(self.engine.model_engine.model_loader)
 
+    def finish_weight_update(self, recompute_kv: bool = False) -> None:
+        """Finalize runtime caches and captures after a collective refit.
+
+        Overrides WorkerExtension.finish_weight_update, which always resets the
+        reusable prefix cache. With ``recompute_kv``,
+        ``PyExecutor.recompute_active_requests`` pauses the in-flight requests
+        so they re-prefill under the new weights and resets the prefix cache
+        itself (NVIDIA/TensorRT-LLM#17937). Without it, both the in-flight KV
+        and the reusable prefix cache are kept, as vLLM's in-flight refit does
+        (``pause_generation`` with ``clear_cache=recompute_kv``), which spares
+        every trajectory a full re-prefill of its prompt on the turn after each
+        refit. The colocated IPC path keeps the base reset.
+        """
+        if recompute_kv:
+            self.engine.recompute_active_requests()
+        torch.cuda.synchronize()
+        self.engine.model_engine.restore_compiled_model_after_refit(
+            self.engine.resource_manager
+        )
+
     # ------------------------------------------------------------------ #
     #  NCCL weight receive + reload
     # ------------------------------------------------------------------ #
@@ -150,9 +170,10 @@ class NcclExtension(WorkerExtension):
             recompute_kv: If True, call ``recompute_active_requests()`` after
                 the refit: in-flight requests are re-prefilled under the new
                 weights and the prefix cache is reset. If False, in-flight
-                requests keep decoding with their current KV cache. With
-                ``drain=True`` there are no in-flight requests, so True reduces
-                to a prefix-cache reset.
+                requests keep decoding with their current KV cache and the
+                reusable prefix cache is kept (see ``finish_weight_update``).
+                With ``drain=True`` there are no in-flight requests, so True
+                reduces to a prefix-cache reset.
         """
         assert hasattr(self, "state_dict_info") and self.state_dict_info is not None, (
             "state_dict_info not set — call prepare_refit_info first"
@@ -180,10 +201,11 @@ class NcclExtension(WorkerExtension):
 
         with self.engine.control_action(drain=drain):
             try:
-                # Delegate the whole refit lifecycle to WorkerExtension: begin
+                # Delegate the refit lifecycle to WorkerExtension: begin
                 # unwraps a torch.compile'd model (without which load_weights
                 # matches nothing and allow_partial_loading silently keeps the
-                # old weights), finish re-wraps it and resets the prefix cache.
+                # old weights), finish re-wraps it; the override above keeps
+                # the prefix cache unless recompute_kv.
                 # The device is already quiesced -- py_executor's
                 # _handle_control_request synchronizes before releasing the
                 # barrier control_action waits on.
@@ -195,11 +217,7 @@ class NcclExtension(WorkerExtension):
                     post_unpack_func=load_model_weight_func,
                 )
                 self.finalize_weight_update()
-                if recompute_kv:
-                    # Re-prefill in-flight requests under the new weights; this
-                    # also resets the prefix cache (NVIDIA/TensorRT-LLM#17937).
-                    self.engine.recompute_active_requests()
-                self.finish_weight_update()
+                self.finish_weight_update(recompute_kv=recompute_kv)
             except Exception:
                 model_engine.model_loader.abort_update_weights()
                 raise
@@ -301,7 +319,9 @@ class NcclExtension(WorkerExtension):
                 self.zmq_socket.send(IPCProtocol.ACK.value.encode())
 
             self.finalize_weight_update()
-            self.finish_weight_update()
+            # Colocated refits run with generation stopped; keep the base reset of
+            # the prefix cache there rather than the in-flight override above.
+            super().finish_weight_update()
             gc.collect()
             torch.cuda.empty_cache()
             return True
