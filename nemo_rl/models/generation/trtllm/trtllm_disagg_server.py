@@ -21,6 +21,7 @@ handshake -- is the disagg server's.
 
 import json
 import logging
+import os
 import threading
 import time
 from typing import Any, Optional
@@ -628,8 +629,17 @@ class DisaggServerActorImpl:
                 model_name, default_chat_template_kwargs or {}, chat_template
             )
             self._capture = TrtllmCaptureHost()
+        # A timed-out gen request is retried with the same id on the same decode
+        # server, whose leftover KV history then exceeds prompt_len and crashes
+        # the engine ("History length cannot be decreased"). Long SWE turns
+        # exceed the 1800 s default, so keep the timeout well above them.
+        req_timeout_secs = int(os.environ.get("TRTLLM_DISAGG_REQ_TIMEOUT_SECS", "10800"))
         self._thread, self._base_url, self._server = start_server(
-            config, port=self._port, tokenize_fn=tokenize_fn, capture_host=self._capture
+            config,
+            port=self._port,
+            req_timeout_secs=req_timeout_secs,
+            tokenize_fn=tokenize_fn,
+            capture_host=self._capture,
         )
 
     def setup_token_capture(self, dp_cfg: Any, staging_partition: str) -> None:
