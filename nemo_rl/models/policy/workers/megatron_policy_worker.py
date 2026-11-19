@@ -5053,6 +5053,18 @@ class MegatronPolicyWorkerImpl(
             self._async_checkpoint_cuda_cache_active = True
 
         try:
+            # After training and refit the caching allocator holds tens of GiB, leaving DCP's
+            # NCCL scatter in save planning without device memory ("unhandled cuda error").
+            torch.cuda.synchronize()
+            gc.collect()
+            torch.cuda.empty_cache()
+            _free_b, _total_b = torch.cuda.mem_get_info()
+            print(
+                f"[ckpt-mem] rank={torch.distributed.get_rank()} gpu free={_free_b / 2**30:.1f} GiB"
+                f" / total={_total_b / 2**30:.1f} GiB, allocated={torch.cuda.memory_allocated() / 2**30:.1f} GiB,"
+                f" reserved={torch.cuda.memory_reserved() / 2**30:.1f} GiB",
+                flush=True,
+            )
             # Block until any previous async save is fully written to disk.
             # With sync save this is a no-op.
             maybe_finalize_async_save(
