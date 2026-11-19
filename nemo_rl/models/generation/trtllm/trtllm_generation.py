@@ -54,6 +54,11 @@ if TYPE_CHECKING:
     from nemo_rl.data_plane.interfaces import DataPlaneConfig
 
 
+# Set to "1" to place MNNVL engines on contiguous bundles without the
+# multicast-clique check below (the placement before that check existed).
+_MNNVL_CONTIGUOUS_ENV = "NRL_TRTLLM_MNNVL_CONTIGUOUS_PLACEMENT"
+
+
 @ray.remote(num_cpus=0)  # pragma: no cover
 def _node_multicast_cliques() -> set[tuple[str, str]]:
     """Return multicast pointer cliques shared by all visible GPUs on a node."""
@@ -641,6 +646,18 @@ class TrtllmGeneration(GenerationInterface):
                     and engine_kwargs.get("allreduce_strategy") == "MNNVL"
                 ):
                     mnnvl_engines.append(engine)
+            if mnnvl_engines and os.environ.get(_MNNVL_CONTIGUOUS_ENV) == "1":
+                # Explicit opt-out: the contiguous topology-order placement every
+                # engine got before the clique check, for a cluster whose
+                # nvidia-smi reports no Multicast Pointer cliques although its
+                # allocation is known to be one multicast domain.
+                print(
+                    f"{_MNNVL_CONTIGUOUS_ENV}=1: skipping the multicast-clique "
+                    f"check for MNNVL engines {mnnvl_engines}; every engine gets "
+                    "contiguous bundles",
+                    flush=True,
+                )
+                mnnvl_engines = []
             if mnnvl_engines:
                 nodes = list(dict.fromkeys(bundle_to_node[bundle] for bundle in flat))
                 clique_results = ray.get(
