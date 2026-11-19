@@ -4075,6 +4075,7 @@ class SingleControllerActor:
                     self._rollout_exhausted.is_set() and len(self._buffer) == 0
                 )
                 ft_save_period = self._master_config.checkpointing.get("ft_save_period")
+                save_at_steps = self._master_config.checkpointing.get("save_at_steps")
                 # _train_steps was already incremented above, so it equals
                 # the legacy loop's 1-indexed `step + 1`.
                 should_save_by_step = (
@@ -4085,6 +4086,10 @@ class SingleControllerActor:
                     or (
                         ft_save_period is not None
                         and self._train_steps % ft_save_period == 0
+                    )
+                    or (
+                        save_at_steps is not None
+                        and self._train_steps in save_at_steps
                     )
                 )
                 # Call once per step and reuse the bool.

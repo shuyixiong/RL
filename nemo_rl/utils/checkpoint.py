@@ -231,6 +231,9 @@ class CheckpointingConfig(TypedDict):
     metric_name: str | None
     higher_is_better: bool
     save_period: int
+    # Extra steps to save at regardless of save_period (SingleController loop only),
+    # e.g. [25, 35, 45]; None or absent = none.
+    save_at_steps: NotRequired[list[int] | None]
     keep_top_k: NotRequired[int | None]
     ft_keep_latest_k: NotRequired[int | None]
     ft_save_period: NotRequired[int]
