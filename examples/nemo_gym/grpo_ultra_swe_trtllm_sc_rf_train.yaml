@@ -1,0 +1,171 @@
+# Ultra SWE GRPO training on the SingleController (SC) path, ready_first sampler.
+# Entrypoint: examples/run_grpo_single_controller.py only. grpo.async_grpo is null here, which
+# the legacy examples/nemo_gym/run_grpo_nemo_gym.py cannot run.
+#
+# Layout: 48 GB200 nodes = 32 Megatron training nodes + 16 TRT-LLM generation nodes. The
+# generation side is one PD replica: 1 prefill DEP32 + 2 decode DEP16.
+#
+# This file = the production poly recipe (defaults; a byte-identical copy of what job 3762951
+# used) + only the deltas that SC / ready_first needs. Everything else still comes from
+# test_assests/ultra/run_grpo_ultra_swe_trtllm_disagg_hsg.sh and the EXTRA_ARGS of
+# submit_pps32_mv2_mmP_trtllmD_to3600_5step_20261118.sh, as for 3762951: geometry, paths,
+# Megatron TP/CP/EP, checkpointing, logging, MTP_ARGS, SHARED/PRE/DEC/ROUTER engine overrides,
+# Gym concurrency, max_model_len.
+# The only change to 3762951's override list: leave MAX_GENERATION_FAILURES unset and pass no
+# grpo.async_grpo.* override at all. Against this file's null block, Hydra rejects such an
+# override, and SC refuses a non-null grpo.async_grpo anyway
+# (examples/run_grpo_single_controller.py:114-122).
+defaults: grpo_ultra_swe_trtllm_disagg_p1x32_d2x16_poly.yaml
+
+grpo:
+  # SC takes its async settings from async_rl below. 3762951's async_grpo maps as follows:
+  #   max_trajectory_age_steps 1 -> async_rl.sampler.max_staleness_versions 1
+  #   in_flight_weight_updates true -> policy.generation.trtllm_cfg.in_flight_weight_updates
+  #   recompute_kv_cache_after_weight_updates false
+  #     -> async_rl.recompute_kv_cache_after_weight_updates
+  #   max_generation_failures 3 -> not expressible under ready_first (see
+  #     async_rl.rollout_failure)
+  async_grpo: null
+  # SC has no validation loop and raises on any of these
+  # (single_controller_utils/setup.py:1327-1331). The poly recipe has val_period 10000. The
+  # launcher passes the same three values, as it did for 3762951; they are repeated here so the
+  # recipe also starts without the launcher.
+  val_period: 0
+  val_at_start: false
+  val_at_end: false
+  # Unchanged from the poly recipe; the SC advantage stage applies each of them while
+  # token_capture is off:
+  #   seq_logprob_error_threshold 2 (single_controller_utils/advantage_stage.py:461-489)
+  #   invalid_tool_call_advantage / malformed_thinking_advantage -5 (advantage_stage.py:627-638;
+  #     allowed with NeMo-Gym and capture off, single_controller_utils/config.py:1911-1931)
+  #   overlong_filtering false (advantage_stage.py:424)
+  # reward_penalties (the launcher's ++reward_penalties.*) are applied per rollout by
+  # RolloutManager (experience/rollout_manager.py:1858; config wired at
+  # single_controller_utils/setup.py:1292, 2564).
+
+loss_fn:
+  # FORCED by ready_first: it needs use_importance_sampling_correction=true (already set in the
+  # poly recipe) and force_on_policy_ratio=false unless use_cispo is set
+  # (single_controller_utils/config.py:1734-1747). 3762951 used true.
+  # GBS = PPS x GPP still means one optimizer step per RL step, so prev_logprobs come from the same
+  # weights as the training forward and the PPO ratio stays ~1. Staleness is still corrected by the
+  # unchanged TIS settings (tis, [0.2, 5]). The one difference: the TIS weights now use the logprob
+  # pass (prev_logprobs) instead of the detached training-forward logprobs
+  # (algorithms/loss/loss_functions.py:758-780, 916-918). 3762951 already ran that logprob pass,
+  # because seq_logprob_error_threshold needs it.
+  force_on_policy_ratio: false
+
+policy:
+  # SC requires PPS x GPP == train_global_batch_size (single_controller_utils/config.py:1710-1721).
+  # The poly default is a smoke value (16); the launcher passes 512, the same value this gives.
+  train_global_batch_size: ${mul:${grpo.num_prompts_per_step},${grpo.num_generations_per_prompt}}
+  megatron_cfg:
+    # 3762951's MTP_ARGS, written here so the recipe can build Ultra on its own; the submit's
+    # MTP_ARGS then set the same values again. Ultra's hybrid layer pattern has an MTP depth,
+    # so with mtp_num_layers 0 Megatron-Bridge cannot build the model (job 3415989, 10-21).
+    # mtp_loss_scaling_factor stays 0.0 (poly), so the MTP layers exist but get no loss.
+    # run_grpo_single_controller.py:178-188 passes trains_mtp=True, but for backend trtllm
+    # configure_generation_config only sets load_format and resolves the role overrides
+    # (nemo_rl/models/generation/__init__.py:239-246). trains_mtp is read only on the vLLM path
+    # (:215-219), so this enables neither speculative decoding nor an MTP refit flag.
+    mtp_num_layers: 5
+    mtp_use_repeated_layer: true
+    mtp_detach_heads: true
+    moe_token_dispatcher_type: flex
+  generation:
+    trtllm_cfg:
+      # For training, configure_generation_config defaults TRT-LLM to dummy weights and fills
+      # them at the first refit (nemo_rl/models/generation/__init__.py:242-245). 3762951 loaded
+      # the HF checkpoint at engine start, and dummy is unverified for the modeling_v2 + MegaMoE
+      # engines.
+      load_format: auto
+      # The poly recipe interpolates these two from grpo.async_grpo, which is null on SC. The
+      # TRT-LLM refit reads them (models/generation/trtllm/trtllm_generation.py:1147-1153).
+      # Values = 3762951.
+      in_flight_weight_updates: true
+      recompute_kv_cache_after_weight_updates: ${async_rl.recompute_kv_cache_after_weight_updates}
+
+checkpointing:
+  # The step-45 chain (sc_rf/submit_sc_rf_age1_to3600_s45chain_20261119.sh) turns checkpointing
+  # on (save_at_steps [25,35,45] + the must_save_by timeout save of every leg). SC checkpointing
+  # with the replay-capable ready_first sampler requires this key
+  # (single_controller_utils/setup.py:1375-1392).
+  # No _override_ here, so the launcher's ~checkpointing.model_save_format and
+  # ~checkpointing.save_consolidated still find their keys. metric_name train:total_reward/mean
+  # already satisfies SC's train:* rule (single_controller_utils/config.py:1752-1763).
+  save_data_plane: true
+
+# TransferQueue data plane. Mandatory for run_grpo_single_controller.py (:124-129).
+# Values = the SC exemplar (examples/configs/grpo_math_1B.yaml:710-727).
+data_plane:
+  enabled: true
+  impl: transfer_queue
+  backend: simple
+  claim_meta_poll_interval_s: 0.5
+  simple:
+    # TQ wants >= 2 units per Ray node. 96 at 48 nodes; TQ's own SPREAD placement.
+    num_storage_units: ${mul:2,${cluster.num_nodes}}
+
+async_rl:
+  sampler:
+    # Gated admission: at trainer version v, prompt batches 0..v+1 may be dispatched, so at most
+    # 2 batches = 64 prompt groups = 1024 trajectories are outstanding, as with 3762951's age 1.
+    # Selection: the step takes the first finished groups whose start weight is <= v, whichever
+    # batch they came from; if more are ready, the earliest dispatched go first. Late stragglers
+    # are never evicted (algorithms/async_utils/staleness_sampler.py:498-503 gate,
+    # 523-575 ReadyFirstSampler, 341-348 selection).
+    name: ready_first
+    max_staleness_versions: 1
+  # = PPS: every step waits for 32 ready groups and trains them as one chunk, with one logprob
+  # pass and one optimizer step. The target is PPS minus dropped groups, and the drop budget is 0
+  # (single_controller.py:3110, 3318-3365). This is 3762951's full-batch step, 32 x 16 = 512 rows.
+  min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
+  # 2 x PPS = 64 prompt groups in flight = 1024 trajectories = 16 Gym replicas x concurrency 64.
+  # Matches the gate above, so the semaphore never binds before the gate does.
+  max_inflight_prompts: ${mul:2,${grpo.num_prompts_per_step}}
+  # The gated sampler's required capacity is PPS x (max_staleness_versions + 1) = 64
+  # (staleness_sampler.py:462-468; checked at single_controller_utils/config.py:1723-1732).
+  max_buffered_rollouts: ${mul:2,${grpo.num_prompts_per_step}}
+  # = 3762951 (async_grpo.recompute_kv_cache_after_weight_updates false). The SC default is true.
+  recompute_kv_cache_after_weight_updates: false
+  rollout_failure:
+    # Must stay 0. ready_first stamps no target step, so any drop budget is a startup ValueError
+    # (single_controller_utils/config.py:1218-1245). Legacy max_generation_failures=3 has no
+    # equivalent here. Each prompt group still gets up to max_infra_attempts_per_prompt=5 and
+    # max_data_attempts_per_prompt=2, plus nemo_gym.max_row_attempts=3 per row, before the run
+    # ends. 3762951 and 3771967 logged 0 failed batch workers.
+    max_skipped_prompts: 0
+    max_consecutive_dropped_prompts: 0
+  generation_fleet_health:
+    # SC TRT-LLM runs a fixed fleet and refuses fleet health, shard restarts and any refit
+    # deadline. The class default is 300 s, so null is required
+    # (trtllm_generation.py:151-157; generation/interfaces.py:473-492).
+    enabled: false
+    restart_dead_shards: false
+    refit_timeout_s: null
+  generation_router:
+    # TRT-LLM serves Gym through its own PD frontends (trtllm_generation.py:180-184).
+    enabled: false
+  stall_watchdog:
+    # A stall = no rollout committed and no train step finished for stall_timeout_s. The action is
+    # warn (the default), so the in-actor check only logs. The driver's liveness watch
+    # (single_controller_utils/utils.py:458-502) ends the run only after the SC event loop has been
+    # unresponsive for stall_timeout_s. 7200 s = 2 x the 3600 s agent timeout. No
+    # rollout_failure deadline is set, so the stall_timeout_s > deadline check is trivially met.
+    interval_s: 30
+    stall_timeout_s: 7200
+    stall_action: warn
+  # Advantage stage in the controller process (the default; rollout-only ran it this way at the
+  # same 32 x 16 scale).
+  num_advantage_workers: 0
+  diagnostics: false
+
+rollout_checkpointing:
+  # Observability only: rollout/throughput/* every 10 s (controller_inflight_rollouts, buffer
+  # occupancy, ...) on a wall-clock W&B axis (single_controller.py:1110-1131). No snapshots.
+  telemetry_interval_s: 10
+
+token_capture:
+  # Must stay off: Gym 17abf2d in this image has no CAPTURE_REFUSAL_HEADER, and capture rejects
+  # the -5 message-level advantages (single_controller_utils/config.py:1911-1925).
+  enabled: false
