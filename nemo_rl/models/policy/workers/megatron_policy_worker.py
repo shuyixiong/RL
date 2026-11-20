@@ -1046,6 +1046,15 @@ class MegatronPolicyWorkerImpl(
         param_sync_func = model_and_optimizer_state.param_sync_func
         self.draft_model = model_and_optimizer_state.draft_model
         self._colocated_reshard_plan = model_and_optimizer_state.colocated_reshard_plan
+        # A resume loads the checkpoint, optimizer state included, inside
+        # setup_model_and_optimizer. The loader's staging leaves the caching allocator
+        # holding about 40 GB above the live tensors, so the GPU looks full. The NCCL
+        # communicators created next (refit metadata, weight sync) allocate outside
+        # that cache and fail: job 3777487 died with "NCCL error ... unhandled cuda
+        # error" in prepare_refit_info, with a few MB free per rank. Give the unused
+        # cache back to the driver, as the pre-save path in save_checkpoint does.
+        gc.collect()
+        torch.cuda.empty_cache()
         log_gpu_memory_diagnostics(
             label="after_model_setup", worker_type="MegatronPolicyWorker"
         )
