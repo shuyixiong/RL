@@ -2401,7 +2401,12 @@ def setup_single_controller(
             "token_capture.defer_routed_experts_to_policy requires "
             "policy.router_replay.enabled=true"
         )
-    if not restore_data_plane_in_actor:
+    # A restored controller already holds the partition schema. Re-warming it with
+    # float32 placeholders conflicts with restored int64 fields such as input_ids
+    # ("dtype mismatch: existing=torch.int64, incoming=torch.float32" on resume,
+    # job 3777487), the same reason the actor-side (Mooncake) restore warms only a
+    # fresh partition.
+    if not restore_data_plane_in_actor and data_plane_checkpoint_metadata is None:
         _register_single_controller_partitions(
             dp_client,
             master_config=master_config,
