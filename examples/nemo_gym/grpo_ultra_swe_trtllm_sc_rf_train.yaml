@@ -169,3 +169,13 @@ token_capture:
   # Must stay off: Gym 17abf2d in this image has no CAPTURE_REFUSAL_HEADER, and capture rejects
   # the -5 message-level advantages (single_controller_utils/config.py:1911-1925).
   enabled: false
+
+logger:
+  wandb:
+    # Job 3777397 (2026-11-20 BJ) died in SingleControllerActor.__init__ at wandb.init:
+    #   CommError with an HTML "403 Forbidden" body, an edge refusal and not an API-key error.
+    #   The key loaded fine.
+    # Offline mode makes no network calls. The run is written under the logger log_dir
+    # (wandb/offline-run-*); upload it later with `wandb sync`. WandbConfig is
+    # extra="allow" (nemo_rl/utils/logger.py:65), so the key reaches wandb.init unchanged.
+    mode: offline
