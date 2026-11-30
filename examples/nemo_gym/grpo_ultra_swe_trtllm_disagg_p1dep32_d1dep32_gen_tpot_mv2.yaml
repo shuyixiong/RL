@@ -1,0 +1,52 @@
+# Ultra SWE disaggregated rollout, 1 DEP32 prefill + 1 DEP32 decode, on Modeling V2 (the Nemotron-3 Ultra BF16 dep32
+# target) with the decode TPOT recipe of grpo_ultra_swe_trtllm_disagg_p1dep32_d1dep32_gen_tpot.yaml. Decode keeps the
+# TRTLLM BF16 MoE, so the decode MoE tuning of that recipe applies unchanged.
+#
+# Needs TensorRT-LLM shuyixiong/TensorRT-LLM@perf/gen-lowconc-tpot with the dep32 target resolving TRTLLM MoE to the
+# native BF16 leaf (upstream 71af897f72; without it moe_config.backend TRTLLM fails at model construction) and
+# taking in-flight weight updates on TRTLLM MoE (2d0f1d8efa; without it the target refuses the weight-sync
+# extension). TRTLLM's BF16 leaf refits Ultra's Relu2 experts in place; TLLM_TRTLLM_GEN_BF16_INPLACE_REFIT=0 would
+# make it re-stage every routed expert, which the target refuses.
+#
+# Changes against the gen_tpot recipe:
+#   generation.trtllm_kwargs.modeling_v2: require         both engines build the dep32 Modeling V2 target
+#   TRTLLM_NEMOTRON_ULTRA_DEP32_BLOCK_REUSE=1, both       the target admits block reuse only with this opt-in
+#   decode MOE_FRONT_FIRST=1, SPLITK_MAX_ROWS=32,         Modeling V2 decode knobs (router + fc1_latent before the
+#     FI_SSU_MIN_ROWS=8                                   shared-expert fork, split-K dense GEMMs up to 32 rows,
+#                                                         FlashInfer Mamba state update from 8 rows)
+#   PATH with the worker venv's bin first, both           as dominicshanshan's Modeling V2 recipes
+#   The Modeling V1 low-M GEMM setting stays on decode; Modeling V2 does not read it.
+#
+# Rollout-only E2E against the Modeling V1 gen_tpot recipe (job 601946 vs 614423, 16 GB200 nodes, train time 720 s,
+# steps 1-3; step 4 on was disturbed by a Gym re-launch of 31 groups in 614423):
+#   model call p50 / p99, step 1       4.94 / 32.4 s -> 4.87 / 32.6 s
+#   model call p50 / p99, step 3       4.04 / 31.1 s -> 3.80 / 30.7 s
+#   decode device step median          within 3 % in every per-rank batch bucket 1-32
+#   trainer step 1-3 start             968 / 2336 / 3585 s -> 939 / 2272 / 3413 s
+# (That E2E ran both engines with ray_worker_extension_cls null, before 2d0f1d8efa.)
+#
+# Weight-update check (dep32 decode engine alone, 8 GB200 trays, the weight-sync worker extension, 12 buckets):
+# zeroing every routed expert took GSM8K (256, greedy) 0.918 -> 0.016; restoring them from the checkpoint gave
+# 0.918 with 256/256 outputs token-identical, at 0.06 GiB peak above each bucket's own tensors.
+defaults: "grpo_ultra_swe_trtllm_disagg_p1dep32_d1dep32_gen_tpot.yaml"
+
+policy:
+  generation:
+    trtllm_kwargs:
+      modeling_v2: require
+    trtllm_cfg:
+      prefill_engine:
+        trtllm_kwargs:
+          env_overrides:
+            TRTLLM_NEMOTRON_ULTRA_DEP32_BLOCK_REUSE: "1"
+            PATH: "/opt/ray_venvs/nemo_rl.models.generation.trtllm.trtllm_worker_async.TrtllmAsyncGenerationWorker/bin:/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+      decode_engine:
+        trtllm_kwargs:
+          moe_config:
+            backend: TRTLLM
+          env_overrides:
+            TRTLLM_NEMOTRON_ULTRA_DEP32_BLOCK_REUSE: "1"
+            TRTLLM_NEMOTRON_ULTRA_DEP32_MOE_FRONT_FIRST: "1"
+            TRTLLM_NEMOTRON_ULTRA_DEP32_SPLITK_MAX_ROWS: "32"
+            TRTLLM_NEMOTRON_ULTRA_DEP32_FI_SSU_MIN_ROWS: "8"
+            PATH: "/opt/ray_venvs/nemo_rl.models.generation.trtllm.trtllm_worker_async.TrtllmAsyncGenerationWorker/bin:/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
