@@ -596,35 +596,6 @@ def _gym_error_code(response_body: object) -> Optional[str]:
     return code if isinstance(code, str) else None
 
 
-def _gym_optional_failure_markers() -> tuple[str, str]:
-    """Return Gym's admission-closed error code and environment-server failure class.
-
-    Both come from Gym features newer than some deployed images: the v2 checkpoint
-    coordinator (``nemo_gym._checkpoint``) and environment servers. A Gym without
-    them, such as 17abf2d, has no admission gate to refuse a ``/run`` and never
-    writes the environment-server class, so falling back to the literals those
-    newer Gym versions define changes nothing for the rows such a Gym does emit:
-    ``agent_run_error`` and ``agent_request_failed`` still map by HTTP status below.
-    """
-    try:
-        from nemo_gym._checkpoint.errors import AdmissionClosedError
-    except ModuleNotFoundError as error:
-        if error.name not in ("nemo_gym._checkpoint", "nemo_gym._checkpoint.errors"):
-            raise
-        admission_closed_code = "checkpoint_admission_closed"
-    else:
-        admission_closed_code = AdmissionClosedError.code
-    try:
-        from nemo_gym.rollout_collection import ENVIRONMENT_SERVER_FAILURE_CLASS
-    except ImportError:
-        # The caller already imported nemo_gym.rollout_collection, so this can only
-        # be the missing name; the literal matches _normalize_nemo_gym_episode_result.
-        environment_server_failure_class = "environment_server_failed"
-    else:
-        environment_server_failure_class = ENVIRONMENT_SERVER_FAILURE_CLASS
-    return admission_closed_code, environment_server_failure_class
-
-
 def _gym_failure_row_error(
     row: Mapping[str, Any], result: Mapping[str, Any]
 ) -> Optional[Exception]:
@@ -649,28 +620,28 @@ def _gym_failure_row_error(
     # optional extra that rows which ran must not need.
     if "_ng_failure_class" not in result:
         return None
+    from nemo_gym._checkpoint.errors import AdmissionClosedError
+
     # Gym's own set, private but part of the row format this already reads, so a
     # class Gym adds there is not mistaken for a row that ran.
     from nemo_gym.rollout_collection import (
         _NO_RESULT_FAILURE_CLASSES,
+        ENVIRONMENT_SERVER_FAILURE_CLASS,
         NG_FAILURE_CLASS_KEY,
         NG_TERMINAL_KEY,
     )
 
     if result[NG_FAILURE_CLASS_KEY] not in _NO_RESULT_FAILURE_CLASSES:
         return None
-    admission_closed_code, environment_server_failure_class = (
-        _gym_optional_failure_markers()
-    )
     status = result.get("_ng_failure_http_status")
     body = result.get("_ng_failure_response_body")
     message = result.get("_ng_failure_message")
-    if status == 409 and _gym_error_code(body) == admission_closed_code:
+    if status == 409 and _gym_error_code(body) == AdmissionClosedError.code:
         return GymAdmissionClosed(
             f"NeMo-Gym refused /run while a checkpoint has admission closed: {body}",
             row["_rowidx"],
         )
-    if result[NG_FAILURE_CLASS_KEY] == environment_server_failure_class:
+    if result[NG_FAILURE_CLASS_KEY] == ENVIRONMENT_SERVER_FAILURE_CLASS:
         detail = f"NeMo-Gym environment server failed the episode: {message}"
         if result.get(NG_TERMINAL_KEY):
             if is_nemo_gym_task(row):
