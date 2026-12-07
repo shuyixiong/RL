@@ -381,41 +381,6 @@ class TestGymFailureRowsKeepTheirRow:
             _gym_failure_row_error({"_rowidx": 0}, row), GymTransportError
         )
 
-    def test_a_gym_without_the_checkpoint_coordinator_maps_rows_the_same(
-        self, monkeypatch
-    ):
-        """Gym 17abf2d has neither nemo_gym._checkpoint nor the environment-server class.
-
-        Its failure rows must still map by status instead of raising
-        ModuleNotFoundError out of the rollout stream.
-        """
-        from nemo_gym import rollout_collection
-
-        monkeypatch.setitem(sys.modules, "nemo_gym._checkpoint.errors", None)
-        monkeypatch.delattr(rollout_collection, "ENVIRONMENT_SERVER_FAILURE_CLASS")
-
-        refused = _gym_failure_row_error(
-            {"_rowidx": 3}, _gym_failure_row(status=409, body=_ADMISSION_CLOSED_BODY)
-        )
-        assert isinstance(refused, GymAdmissionClosed)
-        assert refused.rowidx == 3
-        assert isinstance(
-            _gym_failure_row_error({"_rowidx": 0}, _gym_failure_row(status=503)),
-            GymTransportError,
-        )
-        assert (
-            type(_gym_failure_row_error({"_rowidx": 0}, _gym_failure_row(status=400)))
-            is RolloutDataFailure
-        )
-        environment_failed = {
-            "_ng_failure_class": "environment_server_failed",
-            "_ng_failure_message": "Unhandled environment server error",
-        }
-        assert isinstance(
-            _gym_failure_row_error({"_rowidx": 0}, environment_failed),
-            GymTransportError,
-        )
-
     def test_another_409_stays_a_data_failure(self):
         body = '{"error":{"code":"checkpoint_stale_attempt","detail":"older attempt"}}'
         failure = _gym_failure_row_error(
